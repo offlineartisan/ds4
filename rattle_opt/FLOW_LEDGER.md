@@ -67,3 +67,45 @@ Measured with `rattle_opt/harness/oracle_baseline.c` (20 rounds after 2 warmup, 
   - `ds4_rattle_vert_axpy_base` vs `ds4_rattle_vert_axpy_opt`: 15 lengths (0..259) **0-ULP bit-exact**
   - `ds4_rattle_bicubic_2d_base` vs `ds4_rattle_bicubic_sep_opt` vs `long double` reference across 8 shapes (`1x1`, `1x17`, `17x1`, `17x9`, `64x48`, `320x240`, `257x131`, `640x480`): **0 differing pixels (`max=0.0`)**
   - Direct FFI micro-bench (`640x480 -> 160x120`): `base=7.797 ms`, `opt=1.610 ms` (**4.84x** even with precomputed tables in base)
+
+## 4. Native C Backport & Multi-Target Verification (`perf/separable-bicubic-resize`)
+- **Touched files:** `ds4_image.c` (`+291` lines), `tests/test_deepseek4_vision_image.c` (`+324` lines); 0 Rattle files or references.
+- **Stack usage (`-fstack-usage`, shipped Makefile flags):**
+  - `ds4_bicubic_horiz_row`: `64` B static (reduced from `3272` B after planar RGB deinterleaving)
+  - `ds4_resize_bicubic_rows`: `592` B dynamic,bounded (down from `1608` B static)
+  - `ds4_resize_rgb_bicubic`: `1024` B static (was `656` B)
+  - `ds4_resize_bicubic_rows_2d` (OOM fallback): `1608` B static
+- **Linked `.text` size (`ds4_image.o`, shipped flags):** `79,484 B -> 93,108 B` (`+13,624 B`), `0` `.data`/`.bss`.
+- **Interleaved pinned CPU 0 benchmark (20 rounds after 2 warmup, AMD Ryzen 9 7900X3D, GCC 16.2.1):**
+  - Shipped Makefile flags (`-O3 -ffast-math -g -march=native -Wall -Wextra -std=c99 -D_GNU_SOURCE -fno-finite-math-only`):
+    - `ds4_4k_3840x2160`: `505.446 ms -> 26.301 ms` (**19.22x**), `diffs=0/1,827,504`
+    - `ds41_1080p_1920x1080`: `397.394 ms -> 14.133 ms` (**28.12x**), `diffs=0/4,949,784`
+    - `qwen4_2048x1536`: `392.357 ms -> 14.080 ms` (**27.87x**), `diffs=0/2,985,984`
+    - `glm53_1920x1080`: `305.573 ms -> 13.069 ms` (**23.38x**), `diffs=0/4,741,632`
+    - `ds4_nonsq_1900x137`: `37.168 ms -> 1.596 ms` (**23.29x**), `diffs=0/464,520`
+    - `ds4_upscale_64x48`: `33.642 ms -> 0.674 ms` (**49.92x**), `diffs=1/451,584` (exact `long double = 86.5`, opt `87` matches `long double`, upstream `86`)
+    - `ds4_tiny_17x9`: `31.573 ms -> 0.549 ms` (**57.53x**), `diffs=0/446,880`
+    - `ds4_edge_1x1`: `9.174 ms -> 0.246 ms` (**37.26x**), `diffs=0/460,992`
+    - `ds4_edge_1x19`: `32.616 ms -> 0.505 ms` (**64.59x**), `diffs=0/493,920`
+    - `ds4_edge_19x1`: `9.489 ms -> 0.326 ms` (**29.08x**), `diffs=0/458,640`
+  - Unpinned multi-threaded (default 8-worker pool, shipped flags):
+    - `ds4_4k_3840x2160`: `69.164 ms -> 8.774 ms` (**7.88x**)
+    - `ds41_1080p_1920x1080`: `57.270 ms -> 5.621 ms` (**10.19x**)
+    - `qwen4_2048x1536`: `54.380 ms -> 4.603 ms` (**11.81x**)
+    - `glm53_1920x1080`: `51.009 ms -> 4.889 ms` (**10.43x**)
+    - `ds4_upscale_64x48`: `17.652 ms -> 0.718 ms` (**24.57x**)
+  - Standard `-O3 -g -march=native` (pinned CPU 0):
+    - `ds4_4k_3840x2160`: `388.349 ms -> 40.514 ms` (**9.59x**), `diffs=0/1,827,504`
+    - `ds41_1080p_1920x1080`: `127.611 ms -> 23.424 ms` (**5.45x**), `diffs=0/4,949,784`
+    - `qwen4_2048x1536`: `172.447 ms -> 21.844 ms` (**7.89x**), `diffs=0/2,985,984`
+    - `glm53_1920x1080`: `123.342 ms -> 18.590 ms` (**6.64x**), `diffs=0/4,741,632`
+    - `ds4_upscale_64x48`: `12.281 ms -> 1.702 ms` (**7.21x**), `diffs=3/451,584` (2 of 3 match `long double`)
+- **Test & sanitizer gates:**
+  - `./tests/test_deepseek4_vision_image`: PASS (expanded parity + boundary suite)
+  - `./tests/test_image_decode`: PASS
+  - `make -j2 cpu`: PASS (0 warnings in `ds4_image.c`)
+  - ASan + UBSan (`-fsanitize=address,undefined`): PASS
+  - Native planted-bug checks: all 4 killed (`skip-weight-norm`, `corrupt-g-channel`, `pull-ring-drop-last-tap`, `push-ring-wrong-wy-idx` -> all exit 1).
+- **Cleanroom `dsp_core` proof candidates (MIT):**
+  - Generic 2D-to-separable 1D convolution algebraic equivalence (`conv2d_eq_sep_q`, `wsum2d_eq_prod_q`, `norm_sep_eq_norm_2d_q`, `sep_flat_norm_q`) over `ℚ`
+  - Catmull-Rom (`a = -0.5`) spline partition-of-unity & linear reproduction identities (`catmull_rom_partition_of_unity_q`, `catmull_rom_linear_repro_q`) over `ℚ`
