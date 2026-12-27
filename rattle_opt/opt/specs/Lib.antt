@@ -1,0 +1,9 @@
+-- SPDX-License-Identifier: MIT
+-- Re-export all specifications from `ds4_base` (which re-exports `dsp_core`) — zero duplicates.
+
+pub from Rattle.ds4_base.specs use
+    Float, binary32, binary64, canonicalize, clamp_round_u8_spec, clane_f64, conv2d_q, conv2d_row_q,
+    cubic_inner_q, cubic_outer_q, dot_seq_q, ds4_cubic_f64_spec, fir_mac64, fir_mac_fma64,
+    five_halves64, four64, half_neg64, hdot_rgb_f64_spec, lane_f64, max_u8_f64, one64, q_five_halves,
+    q_four, q_half, q_three_halves, q_two, sep_conv_q, sum_w_q, three_halves64, two64, u8_to_f64_spec,
+    wsum2d_q, wsum2d_row_q, zero64

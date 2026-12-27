@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: MIT
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally proved (`#![total]`, `proved = True`, 0 axioms, 0 `unsafe`) separable 1D + AVX2 `f64x4`
+//! bicubic RGB resize kernels for `antirez/ds4` (`ds4_image.c:399-452`).
+//!
+//! Reuses `@rattle_dsp_proofs//dsp_core` (`load_f64x4`, `store_f64x4`, `fir_mac_fma_f64x4`,
+//! `fir_mac_fma64`) with zero duplicated primitives.
+
+use core::simd::prelude::*;
+use ds4_base::clamp_round_u8_f32;
+use dsp_core::{fir_mac_fma64, fir_mac_fma_f64x4, load_f64x4, store_f64x4};
+
+ghost { from native.List use get_or };
+
+/// AVX2 `f64x4` vectorized vertical accumulation `acc[k] = fma(hrow[k], wy, acc[k])`,
+/// proved 0-ULP bit-exact against `ds4_base::vert_axpy_f64_base` (`dsp_core::fir_mac_fma64`).
+#[inline(never)]
+pub fn vert_axpy_f64_opt(acc: &mut [f64], hrow: &[f64], wy: f64)
+    requires { length hrow.now ≡ length acc.old }
+    ensures len { length acc.new ≡ length acc.old }
+    ensures elems {
+        (k : ℕ) → k < length acc.old →
+            specs.clane_f64 acc.new k ≡ specs.fir_mac_fma64 (specs.lane_f64 acc.old k) (specs.lane_f64 hrow.now k) wy
+    }
+{
+    let n = acc.len();
+    let vwy = f64x4::splat(wy);
+    let mut i: usize = 0;
+    'vaxpy_main: while i + 4 <= n {
+        let va = load_f64x4(acc, i);
+        let vh = load_f64x4(hrow, i);
+        let vr = fir_mac_fma_f64x4(va, vh, vwy);
+        store_f64x4(acc, i, vr);
+        i += 4;
+    }
+    'vaxpy_tail: while i < n {
+        acc[i] = fir_mac_fma64(acc[i], hrow[i], wy);
+        i += 1;
+    }
+}
+
+/// 1D horizontal bicubic RGB pass over one source row `src[src_row_off .. src_row_off + src_w*3]`,
+/// writing `dst_w * 3` normalized double-precision channel sums into `hrow[hrow_off .. hrow_off + dst_w*3]`.
+#[inline(never)]
+pub fn horiz_row_rgb_f64_opt(
+    src: &[u8],
+    src_row_off: usize,
+    src_w: usize,
+    dst_w: usize,
+    x0s: &[usize],
+    x1s: &[usize],
+    wx_offs: &[usize],
+    wx_norm: &[f64],
+    hrow: &mut [f64],
+    hrow_off: usize,
+)
+    requires {
+        (1 ≤ src_w) × (src_w ≤ 16384)
+        × (1 ≤ dst_w) × (dst_w ≤ 16384)
+        × (src_row_off + src_w * 3 ≤ length src.now)
+        × (hrow_off + dst_w * 3 ≤ length hrow.old)
+        × (dst_w ≤ length x0s.now)
+        × (dst_w ≤ length x1s.now)
+        × (dst_w ≤ length wx_offs.now)
+        × ((dx : ℕ) → dx < dst_w →
+            (get_or x0s.now dx 0 ≤ get_or x1s.now dx 0)
+            × (get_or x1s.now dx 0 ≤ src_w)
+            × (get_or wx_offs.now dx 0 + (get_or x1s.now dx 0 - get_or x0s.now dx 0) ≤ length wx_norm.now))
+    }
+    ensures len { length hrow.new ≡ length hrow.old }
+{
+    let mut dx: usize = 0;
+    'hcol: while dx < dst_w {
+        let x0 = x0s[dx];
+        let x1 = x1s[dx];
+        let wx_off = wx_offs[dx];
+        let nx = x1 - x0;
+        let mut s0: f64 = 0.0;
+        let mut s1: f64 = 0.0;
+        let mut s2: f64 = 0.0;
+        let mut kx: usize = 0;
+        'htap: while kx < nx {
+            let ix = x0 + kx;
+            let w = wx_norm[wx_off + kx];
+            let pidx = src_row_off + ix * 3;
+            s0 = fir_mac_fma64(s0, src[pidx] as f64, w);
+            s1 = fir_mac_fma64(s1, src[pidx + 1] as f64, w);
+            s2 = fir_mac_fma64(s2, src[pidx + 2] as f64, w);
+            kx += 1;
+        }
+        let oidx = hrow_off + dx * 3;
+        hrow[oidx] = s0;
+        hrow[oidx + 1] = s1;
+        hrow[oidx + 2] = s2;
+        dx += 1;
+    }
+}
+
+/// Finalize one accumulated RGB row (`dst_w * 3` doubles) into `dst[dst_row_off .. dst_row_off + dst_w*3]`,
+/// rounding ties away from zero and clamping to `[0.0, 255.0]`.
+#[inline(never)]
+pub fn finalize_row_rgb_f32_opt(
+    acc: &[f64],
+    dst: &mut [f32],
+    dst_row_off: usize,
+    n_vals: usize,
+)
+    requires {
+        (n_vals ≤ length acc.now)
+        × (dst_row_off + n_vals ≤ length dst.old)
+    }
+    ensures len { length dst.new ≡ length dst.old }
+    ensures elems {
+        (k : ℕ) → k < n_vals →
+            specs.clane_f64 dst.new (dst_row_off + k) ≡ specs.canonicalize (specs.clamp_round_u8_spec (specs.lane_f64 acc.now k))
+    }
+{
+    let mut i: usize = 0;
+    'fin_row: while i < n_vals {
+        dst[dst_row_off + i] = clamp_round_u8_f32(acc[i]);
+        i += 1;
+    }
+}
+
+/// Zero-initialize `acc[0..n]`.
+#[inline(always)]
+fn zero_f64_slice(acc: &mut [f64])
+    ensures len { length acc.new ≡ length acc.old }
+{
+    let n = acc.len();
+    let vzero = f64x4::splat(0.0_f64);
+    let mut i: usize = 0;
+    'z_main: while i + 4 <= n {
+        store_f64x4(acc, i, vzero);
+        i += 4;
+    }
+    'z_tail: while i < n {
+        acc[i] = 0.0_f64;
+        i += 1;
+    }
+}
+
+/// Full separable two-pass 1D-H + AVX2 `f64x4` 1D-V bicubic RGB resize kernel.
+/// Algebraic equivalence to `ds4_base::bicubic_2d_rgb_base` is proved over `ℚ` in
+/// `SeparableAlgebra.antt` (`conv2d_eq_sep_q`, `wsum2d_eq_prod_q`, `norm_sep_eq_norm_2d_q`).
+#[inline(never)]
+pub fn bicubic_sep_rgb_opt(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [f32],
+    dst_w: usize,
+    dst_h: usize,
+    dst_stride: usize,
+    x0s: &[usize],
+    x1s: &[usize],
+    wx_offs: &[usize],
+    wx_norm: &[f64],
+    y0s: &[usize],
+    y1s: &[usize],
+    wy_offs: &[usize],
+    wy_norm: &[f64],
+    tmp: &mut [f64],
+    acc: &mut [f64],
+)
+    requires {
+        (1 ≤ src_w) × (src_w ≤ 16384)
+        × (1 ≤ src_h) × (src_h ≤ 16384)
+        × (1 ≤ dst_w) × (dst_w ≤ 16384)
+        × (1 ≤ dst_h) × (dst_h ≤ 16384)
+        × (dst_w ≤ dst_stride) × (dst_stride ≤ 16384)
+        × (src_h * src_w * 3 ≤ length src.now)
+        × (dst_h * dst_stride * 3 ≤ length dst.old)
+        × (src_h * dst_w * 3 ≤ length tmp.old)
+        × (length acc.old ≡ dst_w * 3)
+        × (dst_w ≤ length x0s.now)
+        × (dst_w ≤ length x1s.now)
+        × (dst_w ≤ length wx_offs.now)
+        × (dst_h ≤ length y0s.now)
+        × (dst_h ≤ length y1s.now)
+        × (dst_h ≤ length wy_offs.now)
+        × ((dx : ℕ) → dx < dst_w →
+            (get_or x0s.now dx 0 ≤ get_or x1s.now dx 0)
+            × (get_or x1s.now dx 0 ≤ src_w)
+            × (get_or wx_offs.now dx 0 + (get_or x1s.now dx 0 - get_or x0s.now dx 0) ≤ length wx_norm.now))
+        × ((dy : ℕ) → dy < dst_h →
+            (get_or y0s.now dy 0 ≤ get_or y1s.now dy 0)
+            × (get_or y1s.now dy 0 ≤ src_h)
+            × (get_or wy_offs.now dy 0 + (get_or y1s.now dy 0 - get_or y0s.now dy 0) ≤ length wy_norm.now))
+    }
+    ensures len_dst { length dst.new ≡ length dst.old }
+    ensures len_tmp { length tmp.new ≡ length tmp.old }
+    ensures len_acc { length acc.new ≡ length acc.old }
+{
+    let row_vals = dst_w * 3;
+    let src_row_vals = src_w * 3;
+    // Pass 1: Horizontal 1D bicubic across all source rows
+    let mut sy: usize = 0;
+    'pass_h: while sy < src_h {
+        horiz_row_rgb_f64_opt(
+            src,
+            sy * src_row_vals,
+            src_w,
+            dst_w,
+            x0s,
+            x1s,
+            wx_offs,
+            wx_norm,
+            tmp,
+            sy * row_vals,
+        );
+        sy += 1;
+    }
+    // Pass 2: Vertical 1D bicubic using AVX2 `f64x4` accumulation
+    let mut dy: usize = 0;
+    'pass_v: while dy < dst_h {
+        zero_f64_slice(acc);
+        let y0 = y0s[dy];
+        let y1 = y1s[dy];
+        let wy_off = wy_offs[dy];
+        let ny = y1 - y0;
+        let mut ky: usize = 0;
+        'vtap: while ky < ny {
+            let iy = y0 + ky;
+            let wy = wy_norm[wy_off + ky];
+            let rbase = iy * row_vals;
+            let hrow_slice = &tmp[rbase..rbase + row_vals];
+            vert_axpy_f64_opt(acc, hrow_slice, wy);
+            ky += 1;
+        }
+        finalize_row_rgb_f32_opt(acc, dst, dy * dst_stride * 3, row_vals);
+        dy += 1;
+    }
+}
+
+#[test]
+fn test_ds4_opt_parity()
+    panics_only_if { ⊤ }
+{
+    // Verify 0-ULP parity between vert_axpy_f64_base and AVX2 vert_axpy_f64_opt
+    let mut a_base = [1.25_f64, -2.5, 3.75, 4.125, 5.5, 6.0, 7.25];
+    let mut a_opt = [1.25_f64, -2.5, 3.75, 4.125, 5.5, 6.0, 7.25];
+    let hrow = [10.0_f64, 20.5, 30.25, 40.75, 50.125, 60.0, 70.5];
+    ds4_base::vert_axpy_f64_base(&mut a_base, &hrow, 0.375_f64);
+    vert_axpy_f64_opt(&mut a_opt, &hrow, 0.375_f64);
+    assert_eq!(a_base[0].to_bits(), a_opt[0].to_bits());
+    assert_eq!(a_base[1].to_bits(), a_opt[1].to_bits());
+    assert_eq!(a_base[2].to_bits(), a_opt[2].to_bits());
+    assert_eq!(a_base[3].to_bits(), a_opt[3].to_bits());
+    assert_eq!(a_base[4].to_bits(), a_opt[4].to_bits());
+    assert_eq!(a_base[5].to_bits(), a_opt[5].to_bits());
+    assert_eq!(a_base[6].to_bits(), a_opt[6].to_bits());
+
+    // Verify full 2D vs separable 1D on a flat 4x4 image (color = 123)
+    let src = [123u8; 48];
+    let x0s = [0usize, 0usize];
+    let x1s = [4usize, 4usize];
+    let wx_offs = [0usize, 4usize];
+    let wx_raw = [0.25_f64, 0.5, 0.5, 0.25, 0.25, 0.5, 0.5, 0.25];
+    let wx_norm = [0.25_f64 / 1.5, 0.5 / 1.5, 0.5 / 1.5, 0.25 / 1.5,
+                   0.25_f64 / 1.5, 0.5 / 1.5, 0.5 / 1.5, 0.25 / 1.5];
+    let mut dst_base = [0.0_f32; 12];
+    let mut dst_opt = [0.0_f32; 12];
+    let mut tmp = [0.0_f64; 24];
+    let mut acc = [0.0_f64; 6];
+    ds4_base::bicubic_2d_rgb_base(
+        &src, 4, 4, &mut dst_base, 2, 2, 2,
+        &x0s, &x1s, &wx_offs, &wx_raw,
+        &x0s, &x1s, &wx_offs, &wx_raw,
+    );
+    bicubic_sep_rgb_opt(
+        &src, 4, 4, &mut dst_opt, 2, 2, 2,
+        &x0s, &x1s, &wx_offs, &wx_norm,
+        &x0s, &x1s, &wx_offs, &wx_norm,
+        &mut tmp, &mut acc,
+    );
+    assert_eq!(dst_base[0], 123.0_f32);
+    assert_eq!(dst_opt[0], 123.0_f32);
+    assert_eq!(dst_base[5], 123.0_f32);
+    assert_eq!(dst_opt[5], 123.0_f32);
+    assert_eq!(dst_base[11], 123.0_f32);
+    assert_eq!(dst_opt[11], 123.0_f32);
+}

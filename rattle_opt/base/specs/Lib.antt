@@ -1,0 +1,138 @@
+-- SPDX-License-Identifier: MIT
+-- Specifications for `antirez/ds4` bicubic RGB resize (`ds4_image.c:385-452`).
+-- Re-exports shared primitives from `@rattle_dsp_proofs//dsp_core` with zero duplicates.
+
+pub from Rattle.dsp_core.specs use
+    clane_f64, dot_seq_q, fir_mac64, fir_mac_fma64, lane_f64, q_half, zero64
+pub from RattleIeee.Float use Float, binary32, binary64, canonicalize
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌
+from RattleIeee.Arithmetic use add, div, mul, mul_add, sub, ties_away, to_whole
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use lt
+from RattleIeee.Convert use of_int, rounded
+from RattleIeee.Float use with_sign
+from RattleIntegers.Integer use pos
+from native.List use get_or
+from reals.Rational.Rat use ℚ, 𝟘, 𝟙, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌/◌ as ◌/ℚ◌
+from std.Bool use cond, false
+from std.List use List
+
+-- ============================================================================
+-- 1. IEEE-754 binary64 Catmull-Rom (a = -0.5) cubic kernel & rounding clamp
+-- ============================================================================
+
+abbrev pub one64 : Float
+one64 = of_bits binary64 0x3ff0000000000000
+
+abbrev pub half_neg64 : Float
+half_neg64 = of_bits binary64 0xbfe0000000000000
+
+abbrev pub three_halves64 : Float
+three_halves64 = of_bits binary64 0x3ff8000000000000
+
+abbrev pub two64 : Float
+two64 = of_bits binary64 0x4000000000000000
+
+abbrev pub five_halves64 : Float
+five_halves64 = of_bits binary64 0x4004000000000000
+
+abbrev pub four64 : Float
+four64 = of_bits binary64 0x4010000000000000
+
+abbrev pub max_u8_f64 : Float
+max_u8_f64 = of_bits binary64 0x406fe00000000000
+
+-- Exact binary64 Catmull-Rom kernel matching `ds4_cubic(x, -0.5)` (`ds4_image.c:385-390`):
+--   |x| < 1: (1.5*|x| - 2.5)*|x|*|x| + 1.0
+--   1 <= |x| < 2: ((-0.5*|x| + 2.5)*|x| - 4.0)*|x| + 2.0
+--   |x| >= 2: 0.0
+abbrev pub ds4_cubic_f64_spec : Float → Float
+ds4_cubic_f64_spec x =
+    let ax = with_sign false x in
+    let inner = add binary64 (mul binary64 (mul binary64 (sub binary64 (mul binary64 three_halves64 ax) five_halves64) ax) ax) one64 in
+    let outer = add binary64 (mul binary64 (sub binary64 (mul binary64 (add binary64 (mul binary64 half_neg64 ax) five_halves64) ax) four64) ax) two64 in
+    cond (lt ax one64) inner (cond (lt ax two64) outer zero64)
+
+-- Exact binary64 round-to-nearest-away + clamp [0, 255] + cast to binary32,
+-- matching `ds4_image.c:444-447`.
+abbrev pub clamp_round_u8_spec : Float → Float
+clamp_round_u8_spec v =
+    let r = to_whole ties_away binary64 v in
+    let c0 = cond (lt r zero64) zero64 r in
+    let c1 = cond (lt max_u8_f64 c0) max_u8_f64 c0 in
+    rounded binary32 c1
+
+-- ============================================================================
+-- 2. Exact IEEE-754 1D horizontal RGB channel dot recurrence
+-- ============================================================================
+
+abbrev pub u8_to_f64_spec : ℕ → Float
+u8_to_f64_spec b = of_int binary64 (pos b)
+
+abbrev pub hdot_rgb_f64_spec : List ℕ → ℕ → List Float → ℕ → ℕ → ℕ → Float
+hdot_rgb_f64_spec _ _ _ _ _ zero = zero64
+hdot_rgb_f64_spec src_row x0 wxs wx_off ch (suc k) =
+    let px = u8_to_f64_spec (get_or src_row ((x0 + k) * 3 + ch) 0) in
+    let w = lane_f64 wxs (wx_off + k) in
+    fir_mac_fma64 (hdot_rgb_f64_spec src_row x0 wxs wx_off ch k) px w
+
+-- ============================================================================
+-- 3. Exact ℚ specifications for 2D <-> separable 1D algebraic equivalence
+-- ============================================================================
+
+-- Sum of `n` weights: sum_{i=0}^{n-1} w(i)
+abbrev pub sum_w_q : (ℕ → ℚ) → ℕ → ℚ
+sum_w_q _ zero = 𝟘
+sum_w_q w (suc k) = sum_w_q w k +ℚ w k
+
+-- Inner 2D sum over one source row: sum_{ix=0}^{nx-1} px_row(ix) * (wx(ix) * wy_val)
+abbrev pub conv2d_row_q : (ℕ → ℚ) → ℚ → (ℕ → ℚ) → ℕ → ℚ
+conv2d_row_q _ _ _ zero = 𝟘
+conv2d_row_q wx wy_val px_row (suc ix) =
+    conv2d_row_q wx wy_val px_row ix +ℚ px_row ix *ℚ (wx ix *ℚ wy_val)
+
+-- Non-separable 2D convolution matching `ds4_resize_bicubic_rows`:
+--   sum_{iy=0}^{ny-1} sum_{ix=0}^{nx-1} px(iy, ix) * (wx(ix) * wy(iy))
+abbrev pub conv2d_q : (ℕ → ℚ) → (ℕ → ℚ) → (ℕ → ℕ → ℚ) → ℕ → ℕ → ℚ
+conv2d_q _ _ _ zero _ = 𝟘
+conv2d_q wx wy px (suc iy) nx =
+    conv2d_q wx wy px iy nx +ℚ conv2d_row_q wx (wy iy) (px iy) nx
+
+-- Inner 2D weight sum over one source row: sum_{ix=0}^{nx-1} (wx(ix) * wy_val)
+abbrev pub wsum2d_row_q : (ℕ → ℚ) → ℚ → ℕ → ℚ
+wsum2d_row_q _ _ zero = 𝟘
+wsum2d_row_q wx wy_val (suc ix) = wsum2d_row_q wx wy_val ix +ℚ wx ix *ℚ wy_val
+
+-- Non-separable 2D weight sum matching `ds4_resize_bicubic_rows`:
+--   sum_{iy=0}^{ny-1} sum_{ix=0}^{nx-1} (wx(ix) * wy(iy))
+abbrev pub wsum2d_q : (ℕ → ℚ) → (ℕ → ℚ) → ℕ → ℕ → ℚ
+wsum2d_q _ _ zero _ = 𝟘
+wsum2d_q wx wy (suc iy) nx = wsum2d_q wx wy iy nx +ℚ wsum2d_row_q wx (wy iy) nx
+
+-- Separable two-pass 1D convolution:
+--   sum_{iy=0}^{ny-1} wy(iy) * (sum_{ix=0}^{nx-1} px(iy, ix) * wx(ix))
+-- Reuses `dsp_core.specs.dot_seq_q` for the horizontal pass!
+abbrev pub sep_conv_q : (ℕ → ℚ) → (ℕ → ℚ) → (ℕ → ℕ → ℚ) → ℕ → ℕ → ℚ
+sep_conv_q _ _ _ zero _ = 𝟘
+sep_conv_q wx wy px (suc iy) nx =
+    sep_conv_q wx wy px iy nx +ℚ wy iy *ℚ dot_seq_q (px iy) wx nx
+
+-- Catmull-Rom (a = -0.5) cubic pieces over ℚ (reusing `q_half` from `dsp_core`)
+abbrev pub q_two : ℚ
+q_two = 𝟙 +ℚ 𝟙
+
+abbrev pub q_four : ℚ
+q_four = q_two +ℚ q_two
+
+abbrev pub q_three_halves : ℚ
+q_three_halves = 𝟙 +ℚ q_half
+
+abbrev pub q_five_halves : ℚ
+q_five_halves = q_two +ℚ q_half
+
+abbrev pub cubic_inner_q : ℚ → ℚ
+cubic_inner_q x = (q_three_halves *ℚ x -ℚ q_five_halves) *ℚ x *ℚ x +ℚ 𝟙
+
+abbrev pub cubic_outer_q : ℚ → ℚ
+cubic_outer_q x = ((𝟘 -ℚ q_half) *ℚ x +ℚ q_five_halves) *ℚ x *ℚ x -ℚ q_four *ℚ x +ℚ q_two

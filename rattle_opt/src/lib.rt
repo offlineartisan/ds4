@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: MIT
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge exporting proved `ds4_base` and `ds4_opt` kernels for direct FFI parity
+//! and benchmarking against `antirez/ds4` (`ds4_image.c`).
+
+ghost { from native.List use get_or };
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ds4_rattle_cubic_f64(x: f64) -> f64 {
+    ds4_base::cubic_catmull_rom_f64(x)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ds4_rattle_vert_axpy_base(acc: &mut [f64], hrow: &[f64], wy: f64)
+    requires { length hrow.now ≡ length acc.old }
+    ensures { length acc.new ≡ length acc.old }
+{
+    ds4_base::vert_axpy_f64_base(acc, hrow, wy);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ds4_rattle_vert_axpy_opt(acc: &mut [f64], hrow: &[f64], wy: f64)
+    requires { length hrow.now ≡ length acc.old }
+    ensures { length acc.new ≡ length acc.old }
+{
+    ds4_opt::vert_axpy_f64_opt(acc, hrow, wy);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ds4_rattle_bicubic_2d_base(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [f32],
+    dst_w: usize,
+    dst_h: usize,
+    dst_stride: usize,
+    x0s: &[usize],
+    x1s: &[usize],
+    wx_offs: &[usize],
+    wxs: &[f64],
+    y0s: &[usize],
+    y1s: &[usize],
+    wy_offs: &[usize],
+    wys: &[f64],
+)
+    requires {
+        (1 ≤ src_w) × (src_w ≤ 16384)
+        × (1 ≤ src_h) × (src_h ≤ 16384)
+        × (1 ≤ dst_w) × (dst_w ≤ 16384)
+        × (1 ≤ dst_h) × (dst_h ≤ 16384)
+        × (dst_w ≤ dst_stride) × (dst_stride ≤ 16384)
+        × (src_h * src_w * 3 ≤ length src.now)
+        × (dst_h * dst_stride * 3 ≤ length dst.old)
+        × (dst_w ≤ length x0s.now)
+        × (dst_w ≤ length x1s.now)
+        × (dst_w ≤ length wx_offs.now)
+        × (dst_h ≤ length y0s.now)
+        × (dst_h ≤ length y1s.now)
+        × (dst_h ≤ length wy_offs.now)
+        × ((dx : ℕ) → dx < dst_w →
+            (get_or x0s.now dx 0 ≤ get_or x1s.now dx 0)
+            × (get_or x1s.now dx 0 ≤ src_w)
+            × (get_or wx_offs.now dx 0 + (get_or x1s.now dx 0 - get_or x0s.now dx 0) ≤ length wxs.now))
+        × ((dy : ℕ) → dy < dst_h →
+            (get_or y0s.now dy 0 ≤ get_or y1s.now dy 0)
+            × (get_or y1s.now dy 0 ≤ src_h)
+            × (get_or wy_offs.now dy 0 + (get_or y1s.now dy 0 - get_or y0s.now dy 0) ≤ length wys.now))
+    }
+    ensures { length dst.new ≡ length dst.old }
+{
+    ds4_base::bicubic_2d_rgb_base(
+        src, src_w, src_h, dst, dst_w, dst_h, dst_stride,
+        x0s, x1s, wx_offs, wxs, y0s, y1s, wy_offs, wys,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ds4_rattle_bicubic_sep_opt(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [f32],
+    dst_w: usize,
+    dst_h: usize,
+    dst_stride: usize,
+    x0s: &[usize],
+    x1s: &[usize],
+    wx_offs: &[usize],
+    wx_norm: &[f64],
+    y0s: &[usize],
+    y1s: &[usize],
+    wy_offs: &[usize],
+    wy_norm: &[f64],
+    tmp: &mut [f64],
+    acc: &mut [f64],
+)
+    requires {
+        (1 ≤ src_w) × (src_w ≤ 16384)
+        × (1 ≤ src_h) × (src_h ≤ 16384)
+        × (1 ≤ dst_w) × (dst_w ≤ 16384)
+        × (1 ≤ dst_h) × (dst_h ≤ 16384)
+        × (dst_w ≤ dst_stride) × (dst_stride ≤ 16384)
+        × (src_h * src_w * 3 ≤ length src.now)
+        × (dst_h * dst_stride * 3 ≤ length dst.old)
+        × (src_h * dst_w * 3 ≤ length tmp.old)
+        × (length acc.old ≡ dst_w * 3)
+        × (dst_w ≤ length x0s.now)
+        × (dst_w ≤ length x1s.now)
+        × (dst_w ≤ length wx_offs.now)
+        × (dst_h ≤ length y0s.now)
+        × (dst_h ≤ length y1s.now)
+        × (dst_h ≤ length wy_offs.now)
+        × ((dx : ℕ) → dx < dst_w →
+            (get_or x0s.now dx 0 ≤ get_or x1s.now dx 0)
+            × (get_or x1s.now dx 0 ≤ src_w)
+            × (get_or wx_offs.now dx 0 + (get_or x1s.now dx 0 - get_or x0s.now dx 0) ≤ length wx_norm.now))
+        × ((dy : ℕ) → dy < dst_h →
+            (get_or y0s.now dy 0 ≤ get_or y1s.now dy 0)
+            × (get_or y1s.now dy 0 ≤ src_h)
+            × (get_or wy_offs.now dy 0 + (get_or y1s.now dy 0 - get_or y0s.now dy 0) ≤ length wy_norm.now))
+    }
+    ensures {
+        (length dst.new ≡ length dst.old)
+        × (length tmp.new ≡ length tmp.old)
+        × (length acc.new ≡ length acc.old)
+    }
+{
+    ds4_opt::bicubic_sep_rgb_opt(
+        src, src_w, src_h, dst, dst_w, dst_h, dst_stride,
+        x0s, x1s, wx_offs, wx_norm, y0s, y1s, wy_offs, wy_norm,
+        tmp, acc,
+    );
+}

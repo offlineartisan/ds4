@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally proved (`#![total]`, `proved = True`, 0 axioms, 0 `unsafe`) baseline kernels
+//! modeling `antirez/ds4` bicubic RGB resize (`ds4_image.c:385-452`).
+
+use core::simd::prelude::*;
+use dsp_core::{add64, div64, fir_mac_fma64, mul64, sub64};
+
+ghost { from native.List use get_or };
+
+/// Exact Catmull-Rom (`a = -0.5`) cubic kernel matching `ds4_cubic(x, -0.5)`.
+#[inline(always)]
+pub fn cubic_catmull_rom_f64(x: f64) -> f64
+    ensures { specs.canonicalize result ≡ specs.canonicalize (specs.ds4_cubic_f64_spec x) }
+{
+    let ax = x.abs();
+    if ax < 1.0_f64 {
+        let t0 = sub64(mul64(1.5_f64, ax), 2.5_f64);
+        let t1 = mul64(mul64(t0, ax), ax);
+        add64(t1, 1.0_f64)
+    } else if ax < 2.0_f64 {
+        let t0 = add64(mul64(-0.5_f64, ax), 2.5_f64);
+        let t1 = sub64(mul64(t0, ax), 4.0_f64);
+        add64(mul64(t1, ax), 2.0_f64)
+    } else {
+        0.0_f64
+    }
+}
+
+/// Round to nearest (ties away from zero), clamp to `[0.0, 255.0]`, and convert to `f32`,
+/// matching `ds4_image.c:444-447`.
+#[inline(always)]
+pub fn clamp_round_u8_f32(v: f64) -> f32
+    ensures { specs.canonicalize result ≡ specs.canonicalize (specs.clamp_round_u8_spec v) }
+{
+    let r = v.round();
+    let c0 = if r < 0.0_f64 { 0.0_f64 } else { r };
+    let c1 = if 255.0_f64 < c0 { 255.0_f64 } else { c0 };
+    f64x1::from_array([c1]).cast::<f32>().to_array()[0]
+}
+
+/// Scalar vertical accumulation `acc[k] = fma(hrow[k], wy, acc[k])`,
+/// proved 0-ULP bit-exact against `dsp_core::fir_mac_fma64`.
+#[inline(never)]
+pub fn vert_axpy_f64_base(acc: &mut [f64], hrow: &[f64], wy: f64)
+    requires { length hrow.now ≡ length acc.old }
+    ensures len { length acc.new ≡ length acc.old }
+    ensures elems {
+        (k : ℕ) → k < length acc.old →
+            specs.clane_f64 acc.new k ≡ specs.fir_mac_fma64 (specs.lane_f64 acc.old k) (specs.lane_f64 hrow.now k) wy
+    }
+{
+    let n = acc.len();
+    let mut i: usize = 0;
+    'vaxpy_base: while i < n {
+        acc[i] = fir_mac_fma64(acc[i], hrow[i], wy);
+        i += 1;
+    }
+}
+
+/// Non-separable 2D bicubic RGB resize baseline matching `ds4_resize_bicubic_rows`
+/// (`ds4_image.c:399-452`) using precomputed tap spans and unnormalized weights.
+#[inline(never)]
+pub fn bicubic_2d_rgb_base(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    dst: &mut [f32],
+    dst_w: usize,
+    dst_h: usize,
+    dst_stride: usize,
+    x0s: &[usize],
+    x1s: &[usize],
+    wx_offs: &[usize],
+    wxs: &[f64],
+    y0s: &[usize],
+    y1s: &[usize],
+    wy_offs: &[usize],
+    wys: &[f64],
+)
+    requires {
+        (1 ≤ src_w) × (src_w ≤ 16384)
+        × (1 ≤ src_h) × (src_h ≤ 16384)
+        × (1 ≤ dst_w) × (dst_w ≤ 16384)
+        × (1 ≤ dst_h) × (dst_h ≤ 16384)
+        × (dst_w ≤ dst_stride) × (dst_stride ≤ 16384)
+        × (src_h * src_w * 3 ≤ length src.now)
+        × (dst_h * dst_stride * 3 ≤ length dst.old)
+        × (dst_w ≤ length x0s.now)
+        × (dst_w ≤ length x1s.now)
+        × (dst_w ≤ length wx_offs.now)
+        × (dst_h ≤ length y0s.now)
+        × (dst_h ≤ length y1s.now)
+        × (dst_h ≤ length wy_offs.now)
+        × ((dx : ℕ) → dx < dst_w →
+            (get_or x0s.now dx 0 ≤ get_or x1s.now dx 0)
+            × (get_or x1s.now dx 0 ≤ src_w)
+            × (get_or wx_offs.now dx 0 + (get_or x1s.now dx 0 - get_or x0s.now dx 0) ≤ length wxs.now))
+        × ((dy : ℕ) → dy < dst_h →
+            (get_or y0s.now dy 0 ≤ get_or y1s.now dy 0)
+            × (get_or y1s.now dy 0 ≤ src_h)
+            × (get_or wy_offs.now dy 0 + (get_or y1s.now dy 0 - get_or y0s.now dy 0) ≤ length wys.now))
+    }
+    ensures len { length dst.new ≡ length dst.old }
+{
+    let mut dy: usize = 0;
+    'row_y: while dy < dst_h {
+        let y0 = y0s[dy];
+        let y1 = y1s[dy];
+        let wy_off = wy_offs[dy];
+        let mut dx: usize = 0;
+        'col_x: while dx < dst_w {
+            let x0 = x0s[dx];
+            let x1 = x1s[dx];
+            let wx_off = wx_offs[dx];
+            let mut sum0: f64 = 0.0;
+            let mut sum1: f64 = 0.0;
+            let mut sum2: f64 = 0.0;
+            let mut wsum: f64 = 0.0;
+            let mut ky: usize = 0;
+            let ny = y1 - y0;
+            let nx = x1 - x0;
+            'tap_y: while ky < ny {
+                let iy = y0 + ky;
+                let wy = wys[wy_off + ky];
+                let row_base = iy * src_w;
+                let mut kx: usize = 0;
+                'tap_x: while kx < nx {
+                    let ix = x0 + kx;
+                    let wx = wxs[wx_off + kx];
+                    let w = mul64(wx, wy);
+                    let pidx = (row_base + ix) * 3;
+                    let p0 = src[pidx] as f64;
+                    let p1 = src[pidx + 1] as f64;
+                    let p2 = src[pidx + 2] as f64;
+                    sum0 = add64(sum0, mul64(p0, w));
+                    sum1 = add64(sum1, mul64(p1, w));
+                    sum2 = add64(sum2, mul64(p2, w));
+                    wsum = add64(wsum, w);
+                    kx += 1;
+                }
+                ky += 1;
+            }
+            let didx = (dy * dst_stride + dx) * 3;
+            dst[didx] = clamp_round_u8_f32(div64(sum0, wsum));
+            dst[didx + 1] = clamp_round_u8_f32(div64(sum1, wsum));
+            dst[didx + 2] = clamp_round_u8_f32(div64(sum2, wsum));
+            dx += 1;
+        }
+        dy += 1;
+    }
+}
+
+#[test]
+fn test_ds4_base_smoke()
+    panics_only_if { ⊤ }
+{
+    assert_eq!(cubic_catmull_rom_f64(0.0), 1.0);
+    assert_eq!(cubic_catmull_rom_f64(1.0), 0.0);
+    assert_eq!(cubic_catmull_rom_f64(2.0), 0.0);
+    assert_eq!(cubic_catmull_rom_f64(-0.5), 0.5625);
+    assert_eq!(cubic_catmull_rom_f64(1.5), -0.0625);
+    assert_eq!(clamp_round_u8_f32(-3.2), 0.0);
+    assert_eq!(clamp_round_u8_f32(127.5), 128.0);
+    assert_eq!(clamp_round_u8_f32(300.0), 255.0);
+
+    let mut acc = [1.0_f64, 2.0, 3.0, 4.0, 5.0];
+    let hrow = [10.0_f64, 20.0, 30.0, 40.0, 50.0];
+    vert_axpy_f64_base(&mut acc, &hrow, 0.5_f64);
+    assert_eq!(acc[0], 6.0);
+    assert_eq!(acc[4], 30.0);
+}

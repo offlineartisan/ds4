@@ -1,0 +1,304 @@
+-- SPDX-License-Identifier: MIT
+-- Regime C algebraic equivalence, weight normalization, constant-image preservation,
+-- Catmull-Rom polynomial identities, RGB index bounds safety, and binary64 forward-error
+-- theorems for `antirez/ds4` separable bicubic resize (0 axioms).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌
+from Rattle.ds4_opt.specs use
+    conv2d_q, conv2d_row_q, cubic_inner_q, cubic_outer_q, dot_seq_q, fir_mac_fma64,
+    q_half, q_two, sep_conv_q, sum_w_q, wsum2d_q, wsum2d_row_q
+from Rattle.dsp_core.specs.Lemmas.ErrorExamples use fir_mac_fma64_near
+from Rattle.dsp_core.specs.Lemmas.ErrorFloats use IsFinite, huge, real, tiny
+from Rattle.dsp_core.specs.Lemmas.ErrorLinear use ◌≤±◌
+from Rattle.dsp_core.specs.Lemmas.GridIndex use idx2d_lt
+from Rattle.dsp_core.specs.Lemmas.Near use Near, Near-of-canon, ulp
+from Rattle.dsp_core.specs.Lemmas.R2cFftAlgebra use two_mul_q_half
+from RattleFloats.Solve.Rat use alike, atom, ring
+from RattleIeee.Float use Float, binary64, canonicalize
+from reals.Dedekind use ℝ
+from reals.Dedekind.Real use ℝ_field
+from reals.Field.CompleteField use In, ◌*◌ as ◌*ℝ◌, ◌+◌ as ◌+ℝ◌
+from reals.Rational.Rat use inv, ℚ, 𝟘, 𝟙, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌, ◌/◌ as ◌/ℚ◌
+from reals.Rational.RatLaws use mul-inv
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ============================================================================
+-- 1. 2D <-> Separable 1D algebraic equivalence over ℚ (arbitrary tap counts)
+-- ============================================================================
+
+-- Inner row weight sum factors out `wy_val`:
+--   sum_{ix=0}^{nx-1} (wx(ix) * wy_val) = wy_val * sum_{ix=0}^{nx-1} wx(ix)
+pub wsum2d_row_factor_q :
+    (wx : ℕ → ℚ) (wy_val : ℚ) (nx : ℕ)
+    → wsum2d_row_q wx wy_val nx ≡ wy_val *ℚ sum_w_q wx nx
+wsum2d_row_factor_q wx wy_val zero = ring (reify atom) unfold alike in tt
+wsum2d_row_factor_q wx wy_val (suc ix) =
+    let ih = wsum2d_row_factor_q wx wy_val ix in
+    let step : wy_val *ℚ sum_w_q wx ix +ℚ wx ix *ℚ wy_val ≡ wy_val *ℚ (sum_w_q wx ix +ℚ wx ix) =
+        ring (reify atom) unfold alike in tt in
+    ap (λ t. t +ℚ wx ix *ℚ wy_val) ih ∙ step
+
+-- Full 2D weight sum factors into product of 1D weight sums:
+--   sum_{iy=0}^{ny-1} sum_{ix=0}^{nx-1} (wx(ix) * wy(iy)) = (sum_y wy) * (sum_x wx)
+pub wsum2d_eq_prod_q :
+    (wx wy : ℕ → ℚ) (ny nx : ℕ)
+    → wsum2d_q wx wy ny nx ≡ sum_w_q wy ny *ℚ sum_w_q wx nx
+wsum2d_eq_prod_q wx wy zero nx = ring (reify atom) unfold alike in tt
+wsum2d_eq_prod_q wx wy (suc iy) nx =
+    let ih = wsum2d_eq_prod_q wx wy iy nx in
+    let hrow = wsum2d_row_factor_q wx (wy iy) nx in
+    let step : (sum_w_q wy iy *ℚ sum_w_q wx nx) +ℚ (wy iy *ℚ sum_w_q wx nx)
+               ≡ (sum_w_q wy iy +ℚ wy iy) *ℚ sum_w_q wx nx =
+        ring (reify atom) unfold alike in tt in
+    (λ i. ih i +ℚ hrow i) ∙ step
+
+-- Inner 2D pixel sum factors out `wy_val` into `dsp_core.specs.dot_seq_q`:
+--   sum_{ix=0}^{nx-1} px(ix) * (wx(ix) * wy_val) = wy_val * dot_seq_q px wx nx
+pub conv2d_row_factor_q :
+    (wx : ℕ → ℚ) (wy_val : ℚ) (px_row : ℕ → ℚ) (nx : ℕ)
+    → conv2d_row_q wx wy_val px_row nx ≡ wy_val *ℚ dot_seq_q px_row wx nx
+conv2d_row_factor_q wx wy_val px_row zero = ring (reify atom) unfold alike in tt
+conv2d_row_factor_q wx wy_val px_row (suc ix) =
+    let ih = conv2d_row_factor_q wx wy_val px_row ix in
+    let step : wy_val *ℚ dot_seq_q px_row wx ix +ℚ px_row ix *ℚ (wx ix *ℚ wy_val)
+               ≡ wy_val *ℚ (dot_seq_q px_row wx ix +ℚ px_row ix *ℚ wx ix) =
+        ring (reify atom) unfold alike in tt in
+    ap (λ t. t +ℚ px_row ix *ℚ (wx ix *ℚ wy_val)) ih ∙ step
+
+-- Main 2D-to-Separable 1D Equivalence Theorem over ℚ:
+--   sum_{iy, ix} px(iy, ix) * (wx(ix) * wy(iy)) = sum_iy wy(iy) * (sum_ix px(iy, ix) * wx(ix))
+pub conv2d_eq_sep_q :
+    (wx wy : ℕ → ℚ) (px : ℕ → ℕ → ℚ) (ny nx : ℕ)
+    → conv2d_q wx wy px ny nx ≡ sep_conv_q wx wy px ny nx
+conv2d_eq_sep_q wx wy px zero nx = refl
+conv2d_eq_sep_q wx wy px (suc iy) nx =
+    let ih = conv2d_eq_sep_q wx wy px iy nx in
+    let hrow = conv2d_row_factor_q wx (wy iy) (px iy) nx in
+    λ i. ih i +ℚ hrow i
+
+-- ============================================================================
+-- 2. Weight normalization equivalence over ℚ
+-- ============================================================================
+
+-- Scaling linearity of `dot_seq_q` on the weight vector
+pub dot_seq_scale_r_q :
+    (p w : ℕ → ℚ) (s : ℚ) (n : ℕ)
+    → dot_seq_q p (λ k. w k *ℚ s) n ≡ s *ℚ dot_seq_q p w n
+dot_seq_scale_r_q p w s zero = ring (reify atom) unfold alike in tt
+dot_seq_scale_r_q p w s (suc k) =
+    let ih = dot_seq_scale_r_q p w s k in
+    let step : s *ℚ dot_seq_q p w k +ℚ p k *ℚ (w k *ℚ s)
+               ≡ s *ℚ (dot_seq_q p w k +ℚ p k *ℚ w k) =
+        ring (reify atom) unfold alike in tt in
+    ap (λ t. t +ℚ p k *ℚ (w k *ℚ s)) ih ∙ step
+
+-- Scaling linearity of separable 2-pass convolution on both weight vectors
+pub sep_conv_scale_q :
+    (wx wy : ℕ → ℚ) (sx sy : ℚ) (px : ℕ → ℕ → ℚ) (ny nx : ℕ)
+    → sep_conv_q (λ ix. wx ix *ℚ sx) (λ iy. wy iy *ℚ sy) px ny nx
+      ≡ (sx *ℚ sy) *ℚ sep_conv_q wx wy px ny nx
+sep_conv_scale_q wx wy sx sy px zero nx = ring (reify atom) unfold alike in tt
+sep_conv_scale_q wx wy sx sy px (suc iy) nx =
+    let ih = sep_conv_scale_q wx wy sx sy px iy nx in
+    let hd = dot_seq_scale_r_q (px iy) wx sx nx in
+    let step : (sx *ℚ sy) *ℚ sep_conv_q wx wy px iy nx
+               +ℚ (wy iy *ℚ sy) *ℚ (sx *ℚ dot_seq_q (px iy) wx nx)
+               ≡ (sx *ℚ sy) *ℚ (sep_conv_q wx wy px iy nx +ℚ wy iy *ℚ dot_seq_q (px iy) wx nx) =
+        ring (reify atom) unfold alike in tt in
+    (λ i. ih i +ℚ (wy iy *ℚ sy) *ℚ hd i) ∙ step
+
+-- Helper: prove `inv (a * b) = inv a * inv b` directly from `mul-inv`:
+-- Given `a * b ≠ 0`, `inv (a * b) * ((a * b) * (inv a * inv b)) = inv (a * b) * 1`.
+pub q_inv_mul :
+    (a b : ℚ) → ¬ (a ≡ 𝟘) → ¬ (b ≡ 𝟘) → ¬ (a *ℚ b ≡ 𝟘)
+    → inv a *ℚ inv b ≡ inv (a *ℚ b)
+q_inv_mul a b ha hb hab =
+    let h1 : (a *ℚ b) *ℚ (inv a *ℚ inv b) ≡ 𝟙 =
+        let r : (a *ℚ b) *ℚ (inv a *ℚ inv b) ≡ (a *ℚ inv a) *ℚ (b *ℚ inv b) =
+            ring (reify atom) unfold alike in tt in
+        let m : (a *ℚ inv a) *ℚ (b *ℚ inv b) ≡ 𝟙 *ℚ 𝟙 =
+            λ i. mul-inv a ha i *ℚ mul-inv b hb i in
+        let o : 𝟙 *ℚ 𝟙 ≡ 𝟙 = ring (reify atom) unfold alike in tt in
+        r ∙ m ∙ o in
+    let lhs : inv (a *ℚ b) *ℚ ((a *ℚ b) *ℚ (inv a *ℚ inv b)) ≡ inv a *ℚ inv b =
+        let r : inv (a *ℚ b) *ℚ ((a *ℚ b) *ℚ (inv a *ℚ inv b))
+                ≡ ((a *ℚ b) *ℚ inv (a *ℚ b)) *ℚ (inv a *ℚ inv b) =
+            ring (reify atom) unfold alike in tt in
+        let m : ((a *ℚ b) *ℚ inv (a *ℚ b)) *ℚ (inv a *ℚ inv b) ≡ 𝟙 *ℚ (inv a *ℚ inv b) =
+            ap (λ t. t *ℚ (inv a *ℚ inv b)) (mul-inv (a *ℚ b) hab) in
+        let o : 𝟙 *ℚ (inv a *ℚ inv b) ≡ inv a *ℚ inv b = ring (reify atom) unfold alike in tt in
+        r ∙ m ∙ o in
+    let rhs : inv (a *ℚ b) *ℚ ((a *ℚ b) *ℚ (inv a *ℚ inv b)) ≡ inv (a *ℚ b) =
+        ap (λ t. inv (a *ℚ b) *ℚ t) h1 ∙ (ring (reify atom) unfold alike in tt) in
+    sym lhs ∙ rhs
+
+-- Normalized separable 2-pass bicubic equals 2D bicubic divided by 2D weight sum:
+--   sep_conv_q (wx / sum_x) (wy / sum_y) px ny nx = conv2d_q wx wy px ny nx / wsum2d_q wx wy ny nx
+pub norm_sep_eq_norm_2d_q :
+    (wx wy : ℕ → ℚ) (px : ℕ → ℕ → ℚ) (ny nx : ℕ)
+    → ¬ (sum_w_q wx nx ≡ 𝟘)
+    → ¬ (sum_w_q wy ny ≡ 𝟘)
+    → ¬ (sum_w_q wy ny *ℚ sum_w_q wx nx ≡ 𝟘)
+    → sep_conv_q (λ ix. wx ix *ℚ inv (sum_w_q wx nx)) (λ iy. wy iy *ℚ inv (sum_w_q wy ny)) px ny nx
+      ≡ conv2d_q wx wy px ny nx *ℚ inv (wsum2d_q wx wy ny nx)
+norm_sep_eq_norm_2d_q wx wy px ny nx hwx hwy hwxy =
+    let s1 = sep_conv_scale_q wx wy (inv (sum_w_q wx nx)) (inv (sum_w_q wy ny)) px ny nx in
+    let hcomm : inv (sum_w_q wx nx) *ℚ inv (sum_w_q wy ny) ≡ inv (sum_w_q wy ny) *ℚ inv (sum_w_q wx nx) =
+        ring (reify atom) unfold alike in tt in
+    let hinv = hcomm ∙ q_inv_mul (sum_w_q wy ny) (sum_w_q wx nx) hwy hwx hwxy in
+    let hw = sym (wsum2d_eq_prod_q wx wy ny nx) in
+    let hc = sym (conv2d_eq_sep_q wx wy px ny nx) in
+    let r : inv (wsum2d_q wx wy ny nx) *ℚ conv2d_q wx wy px ny nx
+            ≡ conv2d_q wx wy px ny nx *ℚ inv (wsum2d_q wx wy ny nx) =
+        ring (reify atom) unfold alike in tt in
+    s1
+    ∙ (λ i. (hinv ∙ ap inv hw) i *ℚ hc i)
+    ∙ r
+
+-- ============================================================================
+-- 3. Flat / Constant-Image Preservation (`check_uniform_resample` invariant)
+-- ============================================================================
+
+pub dot_seq_const_q :
+    (c : ℚ) (w : ℕ → ℚ) (n : ℕ)
+    → dot_seq_q (λ _. c) w n ≡ c *ℚ sum_w_q w n
+dot_seq_const_q c w zero = ring (reify atom) unfold alike in tt
+dot_seq_const_q c w (suc k) =
+    let ih = dot_seq_const_q c w k in
+    let step : c *ℚ sum_w_q w k +ℚ c *ℚ w k ≡ c *ℚ (sum_w_q w k +ℚ w k) =
+        ring (reify atom) unfold alike in tt in
+    ap (λ t. t +ℚ c *ℚ w k) ih ∙ step
+
+pub sep_flat_unnorm_q :
+    (wx wy : ℕ → ℚ) (c : ℚ) (ny nx : ℕ)
+    → sep_conv_q wx wy (λ _ _. c) ny nx ≡ c *ℚ (sum_w_q wy ny *ℚ sum_w_q wx nx)
+sep_flat_unnorm_q wx wy c zero nx = ring (reify atom) unfold alike in tt
+sep_flat_unnorm_q wx wy c (suc iy) nx =
+    let ih = sep_flat_unnorm_q wx wy c iy nx in
+    let hd = dot_seq_const_q c wx nx in
+    let step : c *ℚ (sum_w_q wy iy *ℚ sum_w_q wx nx) +ℚ wy iy *ℚ (c *ℚ sum_w_q wx nx)
+               ≡ c *ℚ ((sum_w_q wy iy +ℚ wy iy) *ℚ sum_w_q wx nx) =
+        ring (reify atom) unfold alike in tt in
+    (λ i. ih i +ℚ wy iy *ℚ hd i) ∙ step
+
+-- Normalized separable bicubic maps every constant image `c` identically to `c`.
+pub sep_flat_norm_q :
+    (wx wy : ℕ → ℚ) (c : ℚ) (ny nx : ℕ)
+    → ¬ (sum_w_q wx nx ≡ 𝟘)
+    → ¬ (sum_w_q wy ny ≡ 𝟘)
+    → sep_conv_q (λ ix. wx ix *ℚ inv (sum_w_q wx nx)) (λ iy. wy iy *ℚ inv (sum_w_q wy ny)) (λ _ _. c) ny nx ≡ c
+sep_flat_norm_q wx wy c ny nx hwx hwy =
+    let s1 = sep_conv_scale_q wx wy (inv (sum_w_q wx nx)) (inv (sum_w_q wy ny)) (λ _ _. c) ny nx in
+    let s2 = sep_flat_unnorm_q wx wy c ny nx in
+    let r : (inv (sum_w_q wx nx) *ℚ inv (sum_w_q wy ny)) *ℚ (c *ℚ (sum_w_q wy ny *ℚ sum_w_q wx nx))
+            ≡ c *ℚ ((sum_w_q wx nx *ℚ inv (sum_w_q wx nx)) *ℚ (sum_w_q wy ny *ℚ inv (sum_w_q wy ny))) =
+        ring (reify atom) unfold alike in tt in
+    let m : c *ℚ ((sum_w_q wx nx *ℚ inv (sum_w_q wx nx)) *ℚ (sum_w_q wy ny *ℚ inv (sum_w_q wy ny)))
+            ≡ c *ℚ (𝟙 *ℚ 𝟙) =
+        ap (λ p. c *ℚ p) (λ i. mul-inv (sum_w_q wx nx) hwx i *ℚ mul-inv (sum_w_q wy ny) hwy i) in
+    let o : c *ℚ (𝟙 *ℚ 𝟙) ≡ c = ring (reify atom) unfold alike in tt in
+    s1 ∙ ap (λ t. (inv (sum_w_q wx nx) *ℚ inv (sum_w_q wy ny)) *ℚ t) s2 ∙ r ∙ m ∙ o
+
+-- ============================================================================
+-- 4. Catmull-Rom (a = -0.5) cubic spline partition of unity & linear reproduction
+-- ============================================================================
+
+-- Multiply by 2 to clear the denominator `q_half = 1/2`, solve over `ℚ` with `ring`,
+-- then scale back by `q_half` (reusing `two_mul_q_half` from `dsp_core`).
+pub cubic_inner_2q : (x : ℚ) → q_two *ℚ cubic_inner_q x ≡ ((𝟙 +ℚ q_two) *ℚ x -ℚ (q_two +ℚ q_two +ℚ 𝟙)) *ℚ x *ℚ x +ℚ q_two
+cubic_inner_2q x =
+    let e1 : q_two *ℚ cubic_inner_q x
+             ≡ (((q_two *ℚ q_half) +ℚ q_two) *ℚ x -ℚ ((q_two *ℚ q_half) +ℚ q_two +ℚ q_two)) *ℚ x *ℚ x +ℚ q_two =
+        ring (reify atom) unfold alike in tt in
+    e1 ∙ ap (λ h. ((h +ℚ q_two) *ℚ x -ℚ (h +ℚ q_two +ℚ q_two)) *ℚ x *ℚ x +ℚ q_two) two_mul_q_half
+       ∙ (ring (reify atom) unfold alike in tt)
+
+pub cubic_outer_2q : (x : ℚ) → q_two *ℚ cubic_outer_q x ≡ ((𝟘 -ℚ 𝟙) *ℚ x +ℚ (q_two +ℚ q_two +ℚ 𝟙)) *ℚ x *ℚ x -ℚ (q_two *ℚ (q_two +ℚ q_two)) *ℚ x +ℚ (q_two +ℚ q_two)
+cubic_outer_2q x =
+    let e1 : q_two *ℚ cubic_outer_q x
+             ≡ ((𝟘 -ℚ (q_two *ℚ q_half)) *ℚ x +ℚ ((q_two *ℚ q_half) +ℚ q_two +ℚ q_two)) *ℚ x *ℚ x
+               -ℚ (q_two *ℚ (q_two +ℚ q_two)) *ℚ x +ℚ (q_two +ℚ q_two) =
+        ring (reify atom) unfold alike in tt in
+    e1 ∙ ap (λ h. ((𝟘 -ℚ h) *ℚ x +ℚ (h +ℚ q_two +ℚ q_two)) *ℚ x *ℚ x
+                  -ℚ (q_two *ℚ (q_two +ℚ q_two)) *ℚ x +ℚ (q_two +ℚ q_two)) two_mul_q_half
+       ∙ (ring (reify atom) unfold alike in tt)
+
+pub cancel_q_two : (a b : ℚ) → q_two *ℚ a ≡ q_two *ℚ b → a ≡ b
+cancel_q_two a b h =
+    let l1 : a ≡ (q_two *ℚ q_half) *ℚ a = sym (ap (λ u. u *ℚ a) two_mul_q_half ∙ (ring (reify atom) unfold alike in tt)) in
+    let l2 : (q_two *ℚ q_half) *ℚ a ≡ q_half *ℚ (q_two *ℚ a) = ring (reify atom) unfold alike in tt in
+    let m : q_half *ℚ (q_two *ℚ a) ≡ q_half *ℚ (q_two *ℚ b) = ap (λ u. q_half *ℚ u) h in
+    let r1 : q_half *ℚ (q_two *ℚ b) ≡ (q_two *ℚ q_half) *ℚ b = ring (reify atom) unfold alike in tt in
+    let r2 : (q_two *ℚ q_half) *ℚ b ≡ b = ap (λ u. u *ℚ b) two_mul_q_half ∙ (ring (reify atom) unfold alike in tt) in
+    l1 ∙ l2 ∙ m ∙ r1 ∙ r2
+
+-- For every fractional offset `t : ℚ`, the 4 Catmull-Rom weights sum identically to `1`.
+pub catmull_rom_partition_of_unity_q :
+    (t : ℚ)
+    → cubic_outer_q (𝟙 +ℚ t) +ℚ cubic_inner_q t +ℚ cubic_inner_q (𝟙 -ℚ t) +ℚ cubic_outer_q (q_two -ℚ t) ≡ 𝟙
+catmull_rom_partition_of_unity_q t =
+    let w0 = cubic_outer_q (𝟙 +ℚ t) in
+    let w1 = cubic_inner_q t in
+    let w2 = cubic_inner_q (𝟙 -ℚ t) in
+    let w3 = cubic_outer_q (q_two -ℚ t) in
+    let d : q_two *ℚ (w0 +ℚ w1 +ℚ w2 +ℚ w3)
+            ≡ q_two *ℚ w0 +ℚ q_two *ℚ w1 +ℚ q_two *ℚ w2 +ℚ q_two *ℚ w3 =
+        ring (reify atom) unfold alike in tt in
+    let s : q_two *ℚ w0 +ℚ q_two *ℚ w1 +ℚ q_two *ℚ w2 +ℚ q_two *ℚ w3 ≡ q_two *ℚ 𝟙 =
+        (λ i. cubic_outer_2q (𝟙 +ℚ t) i +ℚ cubic_inner_2q t i +ℚ cubic_inner_2q (𝟙 -ℚ t) i +ℚ cubic_outer_2q (q_two -ℚ t) i)
+        ∙ (ring (reify atom) unfold alike in tt) in
+    cancel_q_two (w0 +ℚ w1 +ℚ w2 +ℚ w3) 𝟙 (d ∙ s)
+
+-- For every fractional offset `t : ℚ`, the 4 Catmull-Rom weights reproduce linear ramps exactly.
+pub catmull_rom_linear_repro_q :
+    (t : ℚ)
+    → (𝟘 -ℚ 𝟙) *ℚ cubic_outer_q (𝟙 +ℚ t)
+      +ℚ 𝟘 *ℚ cubic_inner_q t
+      +ℚ 𝟙 *ℚ cubic_inner_q (𝟙 -ℚ t)
+      +ℚ q_two *ℚ cubic_outer_q (q_two -ℚ t)
+      ≡ t
+catmull_rom_linear_repro_q t =
+    let w0 = cubic_outer_q (𝟙 +ℚ t) in
+    let w1 = cubic_inner_q t in
+    let w2 = cubic_inner_q (𝟙 -ℚ t) in
+    let w3 = cubic_outer_q (q_two -ℚ t) in
+    let lhs = (𝟘 -ℚ 𝟙) *ℚ w0 +ℚ 𝟘 *ℚ w1 +ℚ 𝟙 *ℚ w2 +ℚ q_two *ℚ w3 in
+    let d : q_two *ℚ lhs
+            ≡ (𝟘 -ℚ 𝟙) *ℚ (q_two *ℚ w0) +ℚ 𝟘 *ℚ (q_two *ℚ w1) +ℚ 𝟙 *ℚ (q_two *ℚ w2) +ℚ q_two *ℚ (q_two *ℚ w3) =
+        ring (reify atom) unfold alike in tt in
+    let s : (𝟘 -ℚ 𝟙) *ℚ (q_two *ℚ w0) +ℚ 𝟘 *ℚ (q_two *ℚ w1) +ℚ 𝟙 *ℚ (q_two *ℚ w2) +ℚ q_two *ℚ (q_two *ℚ w3)
+            ≡ q_two *ℚ t =
+        (λ i. (𝟘 -ℚ 𝟙) *ℚ cubic_outer_2q (𝟙 +ℚ t) i
+              +ℚ 𝟘 *ℚ cubic_inner_2q t i
+              +ℚ 𝟙 *ℚ cubic_inner_2q (𝟙 -ℚ t) i
+              +ℚ q_two *ℚ cubic_outer_2q (q_two -ℚ t) i)
+        ∙ (ring (reify atom) unfold alike in tt) in
+    cancel_q_two lhs t (d ∙ s)
+
+-- ============================================================================
+-- 5. RGB 2D buffer index bounds safety (reusing `dsp_core.specs.Lemmas.GridIndex.idx2d_lt`)
+-- ============================================================================
+
+pub rgb_pixel_idx_lt :
+    (iy ix sw sh c : ℕ)
+    → iy < sh → ix < sw → c < 3
+    → (iy * sw + ix) * 3 + c < sh * sw * 3
+rgb_pixel_idx_lt iy ix sw sh c hy hx hc =
+    let h2d : iy * sw + ix < sh * sw = idx2d_lt ix iy sw sh hx hy in
+    omega h2d
+
+-- ============================================================================
+-- 6. Regime C IEEE-754 binary64 forward-error bound on vertical AXPY step
+--    (composing `dsp_core.specs.Lemmas.ErrorExamples.fir_mac_fma64_near` + `Near-of-canon`)
+-- ============================================================================
+
+pub vert_axpy_step_canon_near :
+    (res acc hrow wy : Float) (s_acc s_h s_w : ℝ)
+    → canonicalize res ≡ fir_mac_fma64 acc hrow wy
+    → IsFinite acc → IsFinite hrow → IsFinite wy
+    → (real acc ≤± s_acc) × (real hrow ≤± s_h) × (real wy ≤± s_w)
+    → In tiny huge (s_acc +ℝ s_h *ℝ s_w)
+    → Near (s_acc +ℝ s_h *ℝ s_w) (ulp binary64 *ℝ (s_acc +ℝ s_h *ℝ s_w))
+        res (real acc +ℝ real hrow *ℝ real wy)
+vert_axpy_step_canon_near res acc hrow wy s_acc s_h s_w eq fa fh fw bounds range =
+    Near-of-canon eq (fir_mac_fma64_near acc hrow wy s_acc s_h s_w fa fh fw bounds range)
